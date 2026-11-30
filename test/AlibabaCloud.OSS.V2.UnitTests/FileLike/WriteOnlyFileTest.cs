@@ -680,4 +680,217 @@ public class WriteOnlyFileTest
         await f.AbortCloseAsync();
         Assert.Equal("requester", handler.AbortHeaders!["x-oss-request-payer"]);
     }
+
+    // --- Dispose implicit close ---
+
+    [Fact]
+    public async Task Dispose_WithoutClose_CommitsSmallObject()
+    {
+        var handler = new MultipartUploadServerHandler();
+        var client = MakeClient(handler);
+
+        var data = System.Text.Encoding.ASCII.GetBytes("hello");
+        var f = client.NewWriteOnlyFile("bucket", "key", o => o.PartSize = 16);
+        await WriteAllAsync(f, data);
+
+        // The idiomatic `using` pattern: Dispose alone must commit the object.
+        f.Dispose();
+
+        Assert.Equal(data, handler.PutObjectBody);
+        Assert.Equal(0, handler.InitiateCount);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => f.WriteAsync(new byte[] { 1 }, 0, 1));
+    }
+
+    [Fact]
+    public async Task Dispose_WithoutClose_CommitsMultipartObject()
+    {
+        var handler = new MultipartUploadServerHandler();
+        var client = MakeClient(handler);
+
+        var data = System.Text.Encoding.ASCII.GetBytes("0123456789ABCDEFGHIJ"); // 20 bytes -> parts 8,8,4
+        var f = client.NewWriteOnlyFile("bucket", "key", o =>
+        {
+            o.PartSize = 8;
+            o.ParallelNum = 2;
+        });
+        await WriteAllAsync(f, data);
+
+        f.Dispose();
+
+        Assert.Equal(data, handler.Completed);
+        Assert.Equal(0, handler.AbortCount);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => f.WriteAsync(new byte[] { 1 }, 0, 1));
+    }
+
+    // --- Commit / abort failure paths ---
+
+    [Fact]
+    public async Task Close_CompleteFailure_WrapsIOError_KeepsParts_ThenResumes()
+    {
+        var handler = new MultipartUploadServerHandler();
+        var client = MakeClient(handler);
+
+        var f = client.NewWriteOnlyFile("bucket", "key", o =>
+        {
+            o.PartSize = 8;
+            o.ParallelNum = 1;
+        });
+        var data = System.Text.Encoding.ASCII.GetBytes("AAAAAAAABBBBBBBB"); // two full parts
+        await WriteAllAsync(f, data);
+        await f.FlushAsync(); // drain so the durable prefix reaches 16
+        var cp = f.StatCheckpoint();
+        Assert.Equal(16, cp.Offset);
+
+        handler.CompleteException = new InvalidOperationException("complete boom");
+        var ex = await Assert.ThrowsAsync<IOException>(() => f.CloseAsync());
+        Assert.Contains("close", ex.Message);
+        Assert.Contains("complete boom", ex.Message);
+        // Failure keeps the parts for resume: no auto-abort, no assembled object.
+        Assert.Equal(0, handler.AbortCount);
+        Assert.Null(handler.Completed);
+
+        // Resume from the checkpoint and finish the commit.
+        handler.CompleteException = null;
+        var resumed = await client.OpenWriteOnlyFileAsync("bucket", "key", cp);
+        Assert.Equal(16, resumed.StatCheckpoint().Offset);
+        await resumed.CloseAsync();
+        Assert.Equal(data, handler.Completed);
+    }
+
+    [Fact]
+    public async Task Close_SmallObjectPutFailure_WrapsIOError()
+    {
+        var handler = new MultipartUploadServerHandler { FailPutObject = true };
+        var client = MakeClient(handler);
+
+        var f = client.NewWriteOnlyFile("bucket", "key", o => o.PartSize = 16);
+        await WriteAllAsync(f, System.Text.Encoding.ASCII.GetBytes("hello"));
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => f.CloseAsync());
+        Assert.Contains("close", ex.Message);
+        Assert.Contains("AccessDenied", ex.Message);
+        Assert.Equal(0, handler.InitiateCount);
+    }
+
+    [Fact]
+    public async Task InitiateFailure_SurfacesAsIOError_AndSticks()
+    {
+        var handler = new MultipartUploadServerHandler { FailInitiate = true };
+        var client = MakeClient(handler);
+
+        var f = client.NewWriteOnlyFile("bucket", "key", o =>
+        {
+            o.PartSize = 4;
+            o.ParallelNum = 1;
+        });
+
+        // Sealing the first full part triggers Initiate, which fails.
+        var ex = await Assert.ThrowsAsync<IOException>(
+            () => WriteAllAsync(f, System.Text.Encoding.ASCII.GetBytes("AAAA")));
+        Assert.Contains("write", ex.Message);
+        Assert.Contains("AccessDenied", ex.Message);
+        Assert.NotNull(f.StatCheckpoint().LastError);
+
+        // The error is sticky: later writes and close report it; nothing is committed or aborted.
+        await Assert.ThrowsAsync<IOException>(() => f.WriteAsync(new byte[] { 1 }, 0, 1));
+        await Assert.ThrowsAsync<IOException>(() => f.CloseAsync());
+        Assert.Equal(0, handler.CompleteCount);
+        Assert.Equal(0, handler.AbortCount);
+    }
+
+    [Fact]
+    public async Task AbortClose_Failure_WrapsIOError()
+    {
+        var handler = new MultipartUploadServerHandler { FailAbort = true };
+        var client = MakeClient(handler);
+
+        var f = client.NewWriteOnlyFile("bucket", "key", o =>
+        {
+            o.PartSize = 4;
+            o.ParallelNum = 1;
+        });
+        await WriteAllAsync(f, System.Text.Encoding.ASCII.GetBytes("AAAA"));
+        await f.FlushAsync();
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => f.AbortCloseAsync());
+        Assert.Contains("abortclose", ex.Message);
+        Assert.Contains("AccessDenied", ex.Message);
+        Assert.Equal(1, handler.AbortCount); // the abort was attempted
+        Assert.Null(handler.Completed);
+    }
+
+    [Fact]
+    public async Task Flush_InlineUploadPartFailure_SetsSticky()
+    {
+        var handler = new MultipartUploadServerHandler { FailUploadPart = true };
+        var client = MakeClient(handler);
+
+        var f = client.NewWriteOnlyFile("bucket", "key", o =>
+        {
+            o.PartSize = 8;
+            o.ParallelNum = 1;
+        });
+
+        // Less than one part: the failure comes from Flush's inline UploadPart, not a background drain.
+        await WriteAllAsync(f, System.Text.Encoding.ASCII.GetBytes("HELLO"));
+        var ex = await Assert.ThrowsAsync<IOException>(() => f.FlushAsync());
+        Assert.Contains("flush", ex.Message);
+        Assert.Contains("AccessDenied", ex.Message);
+        Assert.NotNull(f.StatCheckpoint().LastError);
+
+        await Assert.ThrowsAsync<IOException>(() => f.WriteAsync(new byte[] { 1 }, 0, 1));
+        await Assert.ThrowsAsync<IOException>(() => f.CloseAsync());
+        Assert.Equal(0, handler.AbortCount);
+    }
+
+    [Fact]
+    public async Task Resume_CrcMismatch_Refused()
+    {
+        var handler = new MultipartUploadServerHandler();
+        handler.SeedPart(1, System.Text.Encoding.ASCII.GetBytes("AAAAAAAA"));
+        var client = MakeClient(handler);
+
+        // Offset matches the server prefix, but the claimed CRC does not.
+        var cp = new WriteCheckpoint
+        {
+            UploadId = handler.UploadId,
+            Offset = 8,
+            PartSize = 8,
+            Crc64 = 12345,
+        };
+
+        var ex = await Assert.ThrowsAsync<CheckpointInvalidException>(
+            () => client.OpenWriteOnlyFileAsync("bucket", "key", cp));
+        Assert.Contains("crc64", ex.Message);
+    }
+
+    [Fact]
+    public async Task Resume_ListPartsPagination()
+    {
+        var handler = new MultipartUploadServerHandler { ListPartsPageSize = 2 };
+        handler.SeedPart(1, System.Text.Encoding.ASCII.GetBytes("AAAAAAAA"));
+        handler.SeedPart(2, System.Text.Encoding.ASCII.GetBytes("BBBBBBBB"));
+        handler.SeedPart(3, System.Text.Encoding.ASCII.GetBytes("CCCCCCCC"));
+        var client = MakeClient(handler);
+
+        var prefix = System.Text.Encoding.ASCII.GetBytes("AAAAAAAABBBBBBBBCCCCCCCC");
+        var cp = new WriteCheckpoint
+        {
+            UploadId = handler.UploadId,
+            Offset = 24,
+            Crc64 = Crc(prefix),
+            PartSize = 8,
+        };
+
+        // Three parts served two per page: resume must walk every page.
+        var f = await client.OpenWriteOnlyFileAsync("bucket", "key", cp);
+        Assert.True(handler.ListPartsCount >= 2);
+        Assert.Equal(24, f.StatCheckpoint().Offset);
+
+        await WriteAllAsync(f, System.Text.Encoding.ASCII.GetBytes("DD"));
+        await f.CloseAsync();
+        Assert.Equal(
+            System.Text.Encoding.ASCII.GetBytes("AAAAAAAABBBBBBBBCCCCCCCCDD"),
+            handler.Completed);
+    }
 }

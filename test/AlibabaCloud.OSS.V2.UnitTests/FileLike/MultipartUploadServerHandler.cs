@@ -31,8 +31,23 @@ internal sealed class MultipartUploadServerHandler : HttpMessageHandler
     /// <summary>When true, every UploadPart responds 403 AccessDenied.</summary>
     public bool FailUploadPart { get; set; }
 
+    /// <summary>When true, InitiateMultipartUpload responds 403 AccessDenied.</summary>
+    public bool FailInitiate { get; set; }
+
+    /// <summary>When true, the small-object PutObject responds 403 AccessDenied.</summary>
+    public bool FailPutObject { get; set; }
+
+    /// <summary>When true, AbortMultipartUpload responds 403 AccessDenied.</summary>
+    public bool FailAbort { get; set; }
+
     /// <summary>When true, ListParts responds 404 NoSuchUpload.</summary>
     public bool NoSuchUpload { get; set; }
+
+    /// <summary>When positive, ListParts serves at most this many parts per page.</summary>
+    public int ListPartsPageSize { get; set; }
+
+    /// <summary>Number of ListParts requests served (across pages).</summary>
+    public int ListPartsCount { get; private set; }
 
     /// <summary>Part numbers whose UploadPart response omits <c>x-oss-hash-crc64ecma</c>.</summary>
     public HashSet<long> OmitPartCrc { get; } = new();
@@ -102,6 +117,8 @@ internal sealed class MultipartUploadServerHandler : HttpMessageHandler
                 AbortCount++;
                 AbortHeaders = CaptureHeaders(request);
             }
+            if (FailAbort)
+                return Error(HttpStatusCode.Forbidden, "AccessDenied", "denied");
             return new HttpResponseMessage(HttpStatusCode.NoContent) { Content = new ByteArrayContent(Array.Empty<byte>()) };
         }
         if (method == HttpMethod.Put)
@@ -117,6 +134,9 @@ internal sealed class MultipartUploadServerHandler : HttpMessageHandler
             InitiateCount++;
             InitiateHeaders = CaptureHeaders(request);
         }
+
+        if (FailInitiate)
+            return Error(HttpStatusCode.Forbidden, "AccessDenied", "denied");
 
         var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
                   $"<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>key</Key><UploadId>{UploadId}</UploadId></InitiateMultipartUploadResult>";
@@ -166,14 +186,33 @@ internal sealed class MultipartUploadServerHandler : HttpMessageHandler
     {
         lock (_lock)
         {
+            ListPartsCount++;
             ListPartsHeaders = CaptureHeaders(request);
             if (NoSuchUpload)
                 return Error(HttpStatusCode.NotFound, "NoSuchUpload", "The specified upload does not exist.");
 
+            var numbers = _parts.Keys.OrderBy(x => x).ToList();
+            var truncated = false;
+            long nextMarker = 0;
+            if (ListPartsPageSize > 0)
+            {
+                var query = request.RequestUri?.Query ?? "";
+                long.TryParse(QueryValue(query, "part-number-marker"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var marker);
+                numbers = numbers.Where(n => n > marker).ToList();
+                if (numbers.Count > ListPartsPageSize)
+                {
+                    truncated = true;
+                    nextMarker = numbers[ListPartsPageSize - 1];
+                    numbers = numbers.Take(ListPartsPageSize).ToList();
+                }
+            }
+
             var sb = new StringBuilder();
             sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListPartsResult>");
-            sb.Append($"<Bucket>bucket</Bucket><Key>key</Key><UploadId>{UploadId}</UploadId><IsTruncated>false</IsTruncated>");
-            foreach (var n in _parts.Keys.OrderBy(x => x))
+            sb.Append($"<Bucket>bucket</Bucket><Key>key</Key><UploadId>{UploadId}</UploadId><IsTruncated>{(truncated ? "true" : "false")}</IsTruncated>");
+            if (truncated)
+                sb.Append($"<NextPartNumberMarker>{nextMarker}</NextPartNumberMarker>");
+            foreach (var n in numbers)
             {
                 var data = _parts[n];
                 sb.Append($"<Part><PartNumber>{n}</PartNumber><ETag>\"etag-{n}\"</ETag><Size>{data.Length}</Size>");
@@ -214,6 +253,9 @@ internal sealed class MultipartUploadServerHandler : HttpMessageHandler
             PutObjectHeaders = CaptureHeaders(request);
             PutObjectQuery = request.RequestUri?.Query;
         }
+
+        if (FailPutObject)
+            return Error(HttpStatusCode.Forbidden, "AccessDenied", "denied");
 
         var resp = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Array.Empty<byte>()) };
         resp.Headers.TryAddWithoutValidation("ETag", "\"put-etag\"");

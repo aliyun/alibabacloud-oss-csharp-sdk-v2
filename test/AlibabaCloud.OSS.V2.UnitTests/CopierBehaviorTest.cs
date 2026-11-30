@@ -266,6 +266,68 @@ public class CopierBehaviorTest
         Assert.Contains("a%26b=c%20d", tagging);
     }
 
+    [Fact]
+    public async Task TestMultipartCopyReplaceTaggingKeepsRequestSideTagging()
+    {
+        var fake = new FakeTransferClient();
+        var data = RandomBytes(300 * 1024);
+        // The source carries tags; REPLACE must ignore them and keep the request-side tagging.
+        fake.SeedObject(Bucket, SrcKey, data, tags: new List<Tag> { new() { Key = "src", Value = "tag" } });
+        var copier = new Copier(fake, o =>
+        {
+            o.MultipartCopyThreshold = 100 * 1024;
+            o.PartSize = 100 * 1024;
+            o.DisableShallowCopy = true;
+        });
+
+        var req = NewCopyReq();
+        req.TaggingDirective = "REPLACE";
+        req.Tagging = "a=b";
+        await copier.CopyAsync(req);
+
+        Assert.Equal(0, fake.GetObjectTaggingCount); // source tags never fetched
+        Assert.Single(fake.InitiateRequests);
+        Assert.Equal("a=b", fake.InitiateRequests[0].Tagging);
+    }
+
+    [Fact]
+    public async Task TestMultipartCopyInvalidMetadataDirectiveThrows()
+    {
+        var fake = new FakeTransferClient();
+        fake.SeedObject(Bucket, SrcKey, RandomBytes(300 * 1024));
+        var copier = new Copier(fake, o =>
+        {
+            o.MultipartCopyThreshold = 100 * 1024;
+            o.PartSize = 100 * 1024;
+            o.DisableShallowCopy = true;
+        });
+
+        var req = NewCopyReq();
+        req.MetadataDirective = "BOGUS";
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => copier.CopyAsync(req));
+        Assert.Contains("MetadataDirective", ex.Message);
+        Assert.Equal(0, fake.UploadPartCopyCount);
+    }
+
+    [Fact]
+    public async Task TestMultipartCopyInvalidTaggingDirectiveThrows()
+    {
+        var fake = new FakeTransferClient();
+        fake.SeedObject(Bucket, SrcKey, RandomBytes(300 * 1024));
+        var copier = new Copier(fake, o =>
+        {
+            o.MultipartCopyThreshold = 100 * 1024;
+            o.PartSize = 100 * 1024;
+            o.DisableShallowCopy = true;
+        });
+
+        var req = NewCopyReq();
+        req.TaggingDirective = "BOGUS";
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => copier.CopyAsync(req));
+        Assert.Contains("TaggingDirective", ex.Message);
+        Assert.Equal(0, fake.UploadPartCopyCount);
+    }
+
     // --- Header / parameter propagation ---
 
     [Fact]

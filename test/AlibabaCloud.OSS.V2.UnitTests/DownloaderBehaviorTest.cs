@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -839,6 +840,192 @@ public class DownloaderBehaviorTest
         }
     }
 
+    [Fact]
+    public async Task TestDownloadResumeProgressContinuity()
+    {
+        var fake = new FakeTransferClient();
+        var data = RandomBytes(350 * 1024); // 4 parts at 100 KiB
+        fake.SeedObject(Bucket, Key, data);
+        var cpDir = Path.Combine(Path.GetTempPath(), "ossdlpg-" + Guid.NewGuid());
+        Directory.CreateDirectory(cpDir);
+        var path = NewDestPath();
+        try
+        {
+            var cts = new CancellationTokenSource();
+            long transferred = 0;
+            var downloader = new Downloader(fake, o =>
+            {
+                o.PartSize = 100 * 1024;
+                o.ParallelNum = 1;
+                o.EnableCheckpoint = true;
+                o.CheckpointDir = cpDir;
+            });
+            var req = new GetObjectRequest
+            {
+                Bucket = Bucket,
+                Key = Key,
+                ProgressFn = (increment, current, total) =>
+                {
+                    if (Interlocked.Add(ref transferred, increment) >= 150 * 1024)
+                        cts.Cancel();
+                }
+            };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                downloader.DownloadFileAsync(req, path, null, cts.Token));
+
+            // Second pass: the resumed download reports the already-downloaded
+            // prefix first, then only the remaining bytes. The cancel threshold
+            // (150 KiB) falls inside the second part, so only the first 100 KiB
+            // part is checkpointed.
+            var callbacks = new List<(long Increment, long Current, long Total)>();
+            var req2 = new GetObjectRequest
+            {
+                Bucket = Bucket,
+                Key = Key,
+                ProgressFn = (increment, current, total) =>
+                {
+                    lock (callbacks) callbacks.Add((increment, current, total));
+                }
+            };
+            var result = await downloader.DownloadFileAsync(req2, path);
+
+            Assert.Equal(data.Length, result.Written);
+            Assert.Equal(data, File.ReadAllBytes(path));
+            lock (callbacks)
+            {
+                Assert.NotEmpty(callbacks);
+                Assert.Equal((100L * 1024, 100L * 1024, 350L * 1024), callbacks[0]);
+                Assert.Equal(350L * 1024, callbacks[callbacks.Count - 1].Current);
+                Assert.Equal(350L * 1024, callbacks.Sum(c => c.Increment));
+                Assert.All(callbacks, c => Assert.Equal(350L * 1024, c.Total));
+            }
+        }
+        finally
+        {
+            CleanUp(path);
+            Directory.Delete(cpDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task TestDownloadForwardsRequestPayer()
+    {
+        var fake = new FakeTransferClient();
+        var data = RandomBytes(300 * 1024);
+        fake.SeedObject(Bucket, Key, data);
+        var downloader = new Downloader(fake, o =>
+        {
+            o.PartSize = 100 * 1024;
+            o.ParallelNum = 1;
+        });
+        var path = NewDestPath();
+        try
+        {
+            var req = new GetObjectRequest { Bucket = Bucket, Key = Key };
+            req.Headers["x-oss-request-payer"] = "requester";
+            var result = await downloader.DownloadFileAsync(req, path);
+
+            Assert.Equal(data.Length, result.Written);
+            Assert.Equal("requester", fake.HeadObjectRequests[0].Headers["x-oss-request-payer"]);
+            Assert.Equal(3, fake.GetObjectRequests.Count);
+            foreach (var g in fake.GetObjectRequests)
+                Assert.Equal("requester", g.Headers["x-oss-request-payer"]);
+        }
+        finally
+        {
+            CleanUp(path);
+        }
+    }
+
+    [Fact]
+    public async Task TestDownloadKeepsRegularTempFileForResume()
+    {
+        var fake = new FakeTransferClient { OnGetObject = _ => new InvalidOperationException("boom") };
+        fake.SeedObject(Bucket, Key, RandomBytes(4096));
+        var cpDir = Path.Combine(Path.GetTempPath(), "ossdlkt-" + Guid.NewGuid());
+        Directory.CreateDirectory(cpDir);
+        var path = NewDestPath();
+        var tempPath = path + ".temp";
+        File.WriteAllText(tempPath, "partial");
+        try
+        {
+            var downloader = new Downloader(fake, o =>
+            {
+                o.EnableCheckpoint = true;
+                o.CheckpointDir = cpDir;
+            });
+            var req = new GetObjectRequest { Bucket = Bucket, Key = Key };
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                downloader.DownloadFileAsync(req, path));
+
+            // A regular temporary file is kept (not removed like a symlink) so a
+            // later checkpoint resume can reuse it; the final path is not created.
+            Assert.True(File.Exists(tempPath));
+            Assert.Equal("partial", File.ReadAllText(tempPath));
+            Assert.False(File.Exists(path));
+        }
+        finally
+        {
+            CleanUp(path);
+            Directory.Delete(cpDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task TestDownloadInvalidPartSizeAndParallelNormalized()
+    {
+        // Zero values fall back to the defaults: default+100 bytes must produce
+        // exactly two ranged gets at the default part size.
+        var fake = new FakeTransferClient();
+        var data = RandomBytes((int)Defaults.DefaultDownloadPartSize + 100);
+        fake.SeedObject(Bucket, Key, data);
+        var downloader = new Downloader(fake);
+        var path = NewDestPath();
+        try
+        {
+            var req = new GetObjectRequest { Bucket = Bucket, Key = Key };
+            var result = await downloader.DownloadFileAsync(req, path,
+                o => { o.PartSize = 0; o.ParallelNum = 0; });
+
+            Assert.Equal(data.Length, result.Written);
+            Assert.Equal(data, File.ReadAllBytes(path));
+            Assert.Equal(2, fake.GetObjectRequests.Count);
+            // ParallelNum normalizes to the default (3), so the two ranged gets run
+            // concurrently and capture order is not guaranteed: compare the range set.
+            var ranges = new List<(long Start, long End)>();
+            foreach (var g in fake.GetObjectRequests) ranges.Add(RangeOf(g));
+            ranges.Sort((a, b) => a.Start.CompareTo(b.Start));
+            Assert.Equal(0, ranges[0].Start);
+            Assert.Equal(Defaults.DefaultDownloadPartSize - 1, ranges[0].End);
+            Assert.Equal(Defaults.DefaultDownloadPartSize, ranges[1].Start);
+            Assert.Equal(data.Length - 1, ranges[1].End);
+        }
+        finally
+        {
+            CleanUp(path);
+        }
+
+        // Negative values also normalize; a small file then uses a single GetObject.
+        var fake2 = new FakeTransferClient();
+        var small = RandomBytes(4096);
+        fake2.SeedObject(Bucket, Key, small);
+        var path2 = NewDestPath();
+        try
+        {
+            var result = await new Downloader(fake2).DownloadFileAsync(
+                new GetObjectRequest { Bucket = Bucket, Key = Key }, path2,
+                o => { o.PartSize = -1; o.ParallelNum = -3; });
+
+            Assert.Equal(small.Length, result.Written);
+            Assert.Equal(small, File.ReadAllBytes(path2));
+            Assert.Single(fake2.GetObjectRequests);
+        }
+        finally
+        {
+            CleanUp(path2);
+        }
+    }
+
     private sealed class TrackingStream : MemoryStream
     {
         public TrackingStream(byte[] data) : base(data, writable: false) { }
@@ -953,6 +1140,162 @@ public class DownloaderBehaviorTest
         }
     }
 
+    [Fact]
+    public async Task TestDownloadCheckpointRemovesTempSymbolicLink()
+    {
+        var target = Path.Combine(Path.GetTempPath(), "ossdl-target-" + Guid.NewGuid());
+        var path = NewDestPath();
+        var tempPath = path + ".temp";
+        File.WriteAllText(target, "original");
+        if (!TryCreateFileSymlink(target, tempPath))
+        {
+            File.Delete(target);
+            return; // symbolic links are not supported on this platform/account
+        }
+
+        var cpDir = Path.Combine(Path.GetTempPath(), "ossdlcs-" + Guid.NewGuid());
+        Directory.CreateDirectory(cpDir);
+        var fake = new FakeTransferClient();
+        var data = RandomBytes(4096);
+        fake.SeedObject(Bucket, Key, data);
+        var downloader = new Downloader(fake, o =>
+        {
+            o.EnableCheckpoint = true;
+            o.CheckpointDir = cpDir;
+        });
+        try
+        {
+            var req = new GetObjectRequest { Bucket = Bucket, Key = Key };
+            var result = await downloader.DownloadFileAsync(req, path);
+
+            Assert.Equal(data.Length, result.Written);
+            Assert.Equal(data, File.ReadAllBytes(path));
+            Assert.Equal("original", File.ReadAllText(target)); // link target untouched
+            Assert.False(IsSymbolicLink(tempPath));
+            Assert.Empty(Directory.GetFiles(cpDir, "*.dcp"));
+        }
+        finally
+        {
+            CleanUp(path);
+            TryDelete(target);
+            Directory.Delete(cpDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task TestDownloadParentDirSymlink()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ossdl-pdir-" + Guid.NewGuid());
+        var realDir = Path.Combine(root, "real");
+        var linkDir = Path.Combine(root, "linkdir");
+        Directory.CreateDirectory(realDir);
+        if (!TryCreateDirectorySymlink(realDir, linkDir))
+        {
+            Directory.Delete(root, true);
+            return; // symbolic links are not supported on this platform/account
+        }
+
+        var path = Path.Combine(linkDir, "object.bin");
+        var fake = new FakeTransferClient();
+        var data = RandomBytes(4096);
+        fake.SeedObject(Bucket, Key, data);
+        var downloader = new Downloader(fake);
+        try
+        {
+            var req = new GetObjectRequest { Bucket = Bucket, Key = Key };
+            var result = await downloader.DownloadFileAsync(req, path);
+
+            Assert.Equal(data.Length, result.Written);
+            // The final file is a regular file under the real directory, not a link.
+            Assert.False(IsSymbolicLink(path));
+            Assert.False(File.Exists(path + ".temp"));
+            Assert.Equal(data, File.ReadAllBytes(Path.Combine(realDir, "object.bin")));
+        }
+        finally
+        {
+            TryDelete(Path.Combine(realDir, "object.bin"));
+            TryDelete(Path.Combine(realDir, "object.bin.temp"));
+            try { Directory.Delete(linkDir, false); } catch { /* best effort */ }
+            try { Directory.Delete(root, true); } catch { /* best effort */ }
+        }
+    }
+
+    // --- Chunk response validation ---
+
+    private static (long Start, long End) RangeOf(GetObjectRequest req)
+    {
+        var spec = req.Range!.Substring(6); // "bytes=start-end"
+        var dash = spec.IndexOf('-');
+        return (long.Parse(spec.Substring(0, dash)), long.Parse(spec.Substring(dash + 1)));
+    }
+
+    private static async Task ExpectChunkValidationError(
+        Action<GetObjectRequest, GetObjectResult> mutate, string messagePart)
+    {
+        var fake = new FakeTransferClient();
+        fake.SeedObject(Bucket, Key, RandomBytes(300 * 1024));
+        fake.MutateGetObjectResult = mutate;
+        var downloader = new Downloader(fake, o => { o.PartSize = 100 * 1024; o.ParallelNum = 1; });
+        var path = NewDestPath();
+        try
+        {
+            var req = new GetObjectRequest { Bucket = Bucket, Key = Key };
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                downloader.DownloadFileAsync(req, path));
+            Assert.Contains(messagePart, ex.Message);
+        }
+        finally
+        {
+            CleanUp(path);
+        }
+    }
+
+    [Fact]
+    public Task TestDownloadChunkMissingContentRangeThrows()
+        => ExpectChunkValidationError((req, result) =>
+        {
+            // A ranged GET for an offset > 0 must carry Content-Range.
+            if (req.Range != null && !req.Range.StartsWith("bytes=0-", StringComparison.Ordinal))
+                result.Headers.Remove("Content-Range");
+        }, "got no Content-Range");
+
+    [Fact]
+    public Task TestDownloadChunkInvalidContentRangeThrows()
+        => ExpectChunkValidationError((_, result) =>
+        {
+            result.Headers["Content-Range"] = "garbage";
+        }, "Invalid Content-Range");
+
+    [Fact]
+    public Task TestDownloadChunkOffsetMismatchThrows()
+        => ExpectChunkValidationError((_, result) =>
+        {
+            result.Headers["Content-Range"] = "bytes 999-1000/307200";
+        }, "expect offset:0, got offset:999");
+
+    [Fact]
+    public Task TestDownloadChunkTotalSizeChangedThrows()
+        => ExpectChunkValidationError((req, result) =>
+        {
+            var (start, end) = RangeOf(req);
+            result.Headers["Content-Range"] = $"bytes {start}-{end}/999999";
+        }, "Source file size changed");
+
+    [Fact]
+    public Task TestDownloadChunkResponseTooLongThrows()
+        => ExpectChunkValidationError((req, result) =>
+        {
+            var (start, end) = RangeOf(req);
+            result.Headers["Content-Range"] = $"bytes {start}-{end + 1}/307200";
+        }, "expect size <=");
+
+    [Fact]
+    public Task TestDownloadChunkEmptyBodyThrows()
+        => ExpectChunkValidationError((_, result) =>
+        {
+            result.InnerBody = null;
+        }, "empty body");
+
     private static bool TryCreateFileSymlink(string targetPath, string linkPath)
     {
         try
@@ -961,6 +1304,24 @@ public class DownloaderBehaviorTest
             File.CreateSymbolicLink(linkPath, targetPath);
 #else
             if (CreateSymbolicLink(linkPath, targetPath, 0) == 0)
+                return false;
+#endif
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryCreateDirectorySymlink(string targetPath, string linkPath)
+    {
+        try
+        {
+#if NET6_0_OR_GREATER
+            File.CreateSymbolicLink(linkPath, targetPath);
+#else
+            if (CreateSymbolicLink(linkPath, targetPath, 1) == 0) // SYMBOLIC_LINK_FLAG_DIRECTORY
                 return false;
 #endif
             return true;
