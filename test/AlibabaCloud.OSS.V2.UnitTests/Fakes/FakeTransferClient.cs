@@ -65,6 +65,11 @@ namespace AlibabaCloud.OSS.V2.UnitTests.Fakes
         public Func<UploadPartCopyRequest, Task>? UploadPartCopyHook;
         public Func<CompleteMultipartUploadRequest, Exception?>? OnComplete;
         public Func<AbortMultipartUploadRequest, Exception?>? OnAbort;
+        public Func<ListPartsRequest, Exception?>? OnListParts;
+        public Action<ListPartsRequest, ListPartsResult>? MutateListPartsResult;
+
+        /// <summary>When positive, ListParts serves at most this many parts per page.</summary>
+        public int ListPartsPageSize;
 
         // --- Captured requests (for assertions) ---
         public readonly List<HeadObjectRequest> HeadObjectRequests = new();
@@ -77,6 +82,7 @@ namespace AlibabaCloud.OSS.V2.UnitTests.Fakes
         public readonly List<UploadPartCopyRequest> UploadPartCopyRequests = new();
         public readonly List<PutObjectRequest> PutObjectRequests = new();
         public readonly List<CopyObjectRequest> CopyObjectRequests = new();
+        public readonly List<ListPartsRequest> ListPartsRequests = new();
 
         /// <summary>Forces the CompleteMultipartUpload response CRC to this value (to simulate a mismatch).</summary>
         public string? CompleteCrcOverride;
@@ -378,6 +384,8 @@ namespace AlibabaCloud.OSS.V2.UnitTests.Fakes
             ListPartsRequest request, OperationOptions? options = null, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref ListPartsCount);
+            lock (_gate) ListPartsRequests.Add(request);
+            ThrowIf(OnListParts?.Invoke(request));
             cancellationToken.ThrowIfCancellationRequested();
 
             var parts = new List<Part>();
@@ -394,6 +402,20 @@ namespace AlibabaCloud.OSS.V2.UnitTests.Fakes
                         });
             }
 
+            var truncated = false;
+            long? nextMarker = null;
+            if (ListPartsPageSize > 0)
+            {
+                var marker = request.PartNumberMarker ?? 0;
+                parts = parts.Where(p => (p.PartNumber ?? 0) > marker).ToList();
+                if (parts.Count > ListPartsPageSize)
+                {
+                    truncated = true;
+                    nextMarker = parts[ListPartsPageSize - 1].PartNumber;
+                    parts = parts.Take(ListPartsPageSize).ToList();
+                }
+            }
+
             var result = new ListPartsResult
             {
                 StatusCode = 200,
@@ -401,9 +423,11 @@ namespace AlibabaCloud.OSS.V2.UnitTests.Fakes
                 Bucket = request.Bucket,
                 Key = request.Key,
                 UploadId = request.UploadId,
-                IsTruncated = false,
+                IsTruncated = truncated,
+                NextPartNumberMarker = nextMarker,
                 Parts = parts
             };
+            MutateListPartsResult?.Invoke(request, result);
             return Task.FromResult(result);
         }
 

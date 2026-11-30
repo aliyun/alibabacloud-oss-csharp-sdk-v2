@@ -265,4 +265,220 @@ public class DownloaderTest
             Directory.Delete(dir, true);
         }
     }
+
+    [Fact]
+    public void TestDownloadCheckpointVerifyDataMismatchInvalidates()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ossdvd-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        var filePath = Path.Combine(dir, "out.bin");
+        const long partSize = 1024;
+        try
+        {
+            var data = new byte[partSize];
+            for (var i = 0; i < data.Length; i++) data[i] = (byte)(i % 251);
+            File.WriteAllBytes(filePath, data);
+            Crc64.InitECMA();
+            var crc = Crc64.Compute(data, 0, data.Length);
+
+            DownloadCheckpoint NewCp(bool verifyData) => DownloadCheckpoint.Create(
+                "bucket", "key", null, null, filePath, dir, verifyData,
+                4096, "2026-01-01T00:00:00Z", "\"etag\"", partSize);
+
+            var cp = NewCp(true);
+            cp.Offset = partSize;
+            cp.Crc64 = crc;
+            cp.Dump();
+
+            // Matching data: the checkpoint verifies and loads.
+            var ok = NewCp(true);
+            ok.Load();
+            Assert.True(ok.Loaded);
+            Assert.Equal(partSize, ok.Offset);
+
+            // Corrupt one already-downloaded byte: VerifyData must invalidate the checkpoint.
+            data[0] ^= 0xFF;
+            File.WriteAllBytes(filePath, data);
+            var bad = NewCp(true);
+            bad.Load();
+            Assert.False(bad.Loaded);
+            Assert.False(File.Exists(cp.CpFilePath)); // invalid checkpoint removed
+
+            // With VerifyData off, the same corrupt data is not detected and the checkpoint loads.
+            cp = NewCp(false);
+            cp.Offset = partSize;
+            cp.Crc64 = crc;
+            cp.Dump();
+            var unchecked_ = NewCp(false);
+            unchecked_.Load();
+            Assert.True(unchecked_.Loaded);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void TestDownloadCheckpointOffsetValidation()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ossdov-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        var filePath = Path.Combine(dir, "out.bin");
+        const long partSize = 1024;
+        try
+        {
+            File.WriteAllBytes(filePath, new byte[4096]);
+
+            bool Loads(string range, long offset, ulong crc)
+            {
+                var cp = DownloadCheckpoint.Create(
+                    "bucket", "key", null, range, filePath, dir, false,
+                    4096, "2026-01-01T00:00:00Z", "\"etag\"", partSize);
+                cp.Offset = offset;
+                cp.Crc64 = crc;
+                cp.Dump();
+                var cp2 = DownloadCheckpoint.Create(
+                    "bucket", "key", null, range, filePath, dir, false,
+                    4096, "2026-01-01T00:00:00Z", "\"etag\"", partSize);
+                cp2.Load();
+                cp2.Remove();
+                return cp2.Loaded;
+            }
+
+            Assert.False(Loads(null, -partSize, 0));      // negative offset
+            Assert.False(Loads(null, 0, 42));             // zero offset with a non-zero CRC
+            Assert.False(Loads(null, partSize + 512, 0)); // offset not aligned to PartSize
+            Assert.True(Loads(null, partSize, 42));       // aligned offset with CRC loads
+
+            // Range download: the offset must not precede the range start.
+            Assert.False(Loads("bytes=2048-4095", partSize, 0));
+            Assert.True(Loads("bytes=2048-4095", 2048, 0));
+
+            // Suffix range "bytes=-2048" over a 4096-byte object starts at 2048.
+            Assert.False(Loads("bytes=-2048", partSize, 0));
+            Assert.True(Loads("bytes=-2048", 2048, 0));
+
+            // Malformed range invalidates the checkpoint.
+            Assert.False(Loads("bytes=abc", partSize, 0));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void TestDownloadCheckpointFieldMismatchInvalidates()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ossdfm-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        var filePath = Path.Combine(dir, "out.bin");
+        const long partSize = 1024;
+        try
+        {
+            File.WriteAllBytes(filePath, new byte[4096]);
+
+            // Fields that do not participate in the checkpoint file name: a mismatched
+            // expectation must invalidate an otherwise well-formed checkpoint.
+            bool LoadsSamePath(long objectSize, string lastModified, long ps)
+            {
+                var cp = DownloadCheckpoint.Create(
+                    "bucket", "key", null, null, filePath, dir, false,
+                    4096, "2026-01-01T00:00:00Z", "\"etag\"", partSize);
+                cp.Offset = partSize;
+                cp.Dump();
+                var cp2 = DownloadCheckpoint.Create(
+                    "bucket", "key", null, null, filePath, dir, false,
+                    objectSize, lastModified, "\"etag\"", ps);
+                cp2.Load();
+                cp2.Remove();
+                return cp2.Loaded;
+            }
+
+            Assert.False(LoadsSamePath(4096, "2026-02-02T00:00:00Z", partSize)); // last modified changed
+            Assert.False(LoadsSamePath(8192, "2026-01-01T00:00:00Z", partSize)); // object size changed
+            Assert.False(LoadsSamePath(4096, "2026-01-01T00:00:00Z", partSize * 2)); // part size changed
+            Assert.True(LoadsSamePath(4096, "2026-01-01T00:00:00Z", partSize)); // control
+
+            // VersionId and FilePath participate in the file name. Place a well-formed
+            // checkpoint under the variant's path: the stored fields must still be compared
+            // and rejected (the MD5 stays intact, so only the field check can fail).
+            var baseCp = DownloadCheckpoint.Create(
+                "bucket", "key", null, null, filePath, dir, false,
+                4096, "2026-01-01T00:00:00Z", "\"etag\"", partSize);
+            baseCp.Offset = partSize;
+            baseCp.Dump();
+
+            var vidCp = DownloadCheckpoint.Create(
+                "bucket", "key", "vid-2", null, filePath, dir, false,
+                4096, "2026-01-01T00:00:00Z", "\"etag\"", partSize);
+            File.Copy(baseCp.CpFilePath, vidCp.CpFilePath);
+            vidCp.Load();
+            Assert.False(vidCp.Loaded);
+
+            var otherPath = Path.Combine(dir, "other.bin");
+            File.WriteAllBytes(otherPath, new byte[4096]);
+            var pathCp = DownloadCheckpoint.Create(
+                "bucket", "key", null, null, otherPath, dir, false,
+                4096, "2026-01-01T00:00:00Z", "\"etag\"", partSize);
+            File.Copy(baseCp.CpFilePath, pathCp.CpFilePath);
+            pathCp.Load();
+            Assert.False(pathCp.Loaded);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void TestDownloadCheckpointInvalidDirThrows()
+    {
+        // ResolveDir falls back to the parent of a non-existing dir; when that parent
+        // does not exist either, Load must surface an invalid-dir error.
+        var missing = Path.Combine(Path.GetTempPath(), "ossdcp-missing-" + Guid.NewGuid(), "sub");
+        var cp = DownloadCheckpoint.Create(
+            "bucket", "key", null, null, "/data/out.bin", missing, false,
+            123456, "2026-01-01T00:00:00Z", "\"etag\"", Defaults.DefaultDownloadPartSize);
+        var ex = Assert.Throws<IOException>(() => cp.Load());
+        Assert.Contains("Invalid checkpoint dir", ex.Message);
+    }
+
+    [Fact]
+    public void TestDownloadCheckpointMagicCorruptRemoved()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ossdmg-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var cp = DownloadCheckpoint.Create(
+                "bucket", "key", null, null, "/data/out.bin", dir, false,
+                123456, "2026-01-01T00:00:00Z", "\"etag\"", Defaults.DefaultDownloadPartSize);
+            cp.Dump();
+
+            // Wrong magic: the file must be rejected and removed.
+            var text = File.ReadAllText(cp.CpFilePath);
+            File.WriteAllText(cp.CpFilePath, text.Replace("Magic=" + Defaults.CheckpointMagic, "Magic=WrongMagic"));
+            var cp2 = DownloadCheckpoint.Create(
+                "bucket", "key", null, null, "/data/out.bin", dir, false,
+                123456, "2026-01-01T00:00:00Z", "\"etag\"", Defaults.DefaultDownloadPartSize);
+            cp2.Load();
+            Assert.False(cp2.Loaded);
+            Assert.False(File.Exists(cp.CpFilePath));
+
+            // Malformed text (no Magic/MD5 header lines) is rejected as well.
+            File.WriteAllText(cp.CpFilePath, "garbage");
+            var cp3 = DownloadCheckpoint.Create(
+                "bucket", "key", null, null, "/data/out.bin", dir, false,
+                123456, "2026-01-01T00:00:00Z", "\"etag\"", Defaults.DefaultDownloadPartSize);
+            cp3.Load();
+            Assert.False(cp3.Loaded);
+            Assert.False(File.Exists(cp.CpFilePath));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
 }

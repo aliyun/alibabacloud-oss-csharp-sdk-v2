@@ -181,6 +181,131 @@ public class UploaderTest
     }
 
     [Fact]
+    public void TestUploadCheckpointMagicCorruptRemoved()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ossucp-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var cp = UploadCheckpoint.Create(
+                "bucket", "key", "/data/file.bin", dir,
+                123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize);
+            cp.UploadId = "upload-id-abc";
+            cp.Dump();
+
+            var text = File.ReadAllText(cp.CpFilePath);
+            File.WriteAllText(cp.CpFilePath, text.Replace("Magic=" + Defaults.CheckpointMagic, "Magic=WrongMagic"));
+
+            var cp2 = UploadCheckpoint.Create(
+                "bucket", "key", "/data/file.bin", dir,
+                123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize);
+            cp2.Load();
+            Assert.False(cp2.Loaded);
+            Assert.False(File.Exists(cp.CpFilePath));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void TestUploadCheckpointEmptyUploadIdInvalid()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ossucp-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // A checkpoint without an upload id cannot anchor a resume.
+            var cp = UploadCheckpoint.Create(
+                "bucket", "key", "/data/file.bin", dir,
+                123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize);
+            cp.Dump();
+
+            var cp2 = UploadCheckpoint.Create(
+                "bucket", "key", "/data/file.bin", dir,
+                123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize);
+            cp2.Load();
+            Assert.False(cp2.Loaded);
+            Assert.False(File.Exists(cp.CpFilePath));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void TestUploadCheckpointFieldMismatchInvalidates()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ossufm-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // Fields that do not participate in the checkpoint file name: a mismatched
+            // expectation must invalidate an otherwise well-formed checkpoint.
+            bool LoadsSamePath(long fileSize, string lastModified, long partSize)
+            {
+                var cp = UploadCheckpoint.Create(
+                    "bucket", "key", "/data/file.bin", dir,
+                    123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize);
+                cp.UploadId = "upload-id-abc";
+                cp.Dump();
+                var cp2 = UploadCheckpoint.Create(
+                    "bucket", "key", "/data/file.bin", dir,
+                    fileSize, lastModified, partSize);
+                cp2.Load();
+                cp2.Remove();
+                return cp2.Loaded;
+            }
+
+            Assert.False(LoadsSamePath(123456, "2026-02-02T00:00:00Z", Defaults.DefaultUploadPartSize)); // mod time changed
+            Assert.False(LoadsSamePath(123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize + 1)); // part size changed
+            Assert.True(LoadsSamePath(123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize)); // control
+
+            // ObjectName and FilePath participate in the file name. Place a well-formed
+            // checkpoint under the variant's path: the stored fields must still be compared
+            // and rejected (the MD5 stays intact, so only the field check can fail).
+            var baseCp = UploadCheckpoint.Create(
+                "bucket", "key", "/data/file.bin", dir,
+                123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize);
+            baseCp.UploadId = "upload-id-abc";
+            baseCp.Dump();
+
+            var nameCp = UploadCheckpoint.Create(
+                "bucket", "other-key", "/data/file.bin", dir,
+                123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize);
+            File.Copy(baseCp.CpFilePath, nameCp.CpFilePath);
+            nameCp.Load();
+            Assert.False(nameCp.Loaded);
+
+            var pathCp = UploadCheckpoint.Create(
+                "bucket", "key", "/data/other.bin", dir,
+                123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize);
+            File.Copy(baseCp.CpFilePath, pathCp.CpFilePath);
+            pathCp.Load();
+            Assert.False(pathCp.Loaded);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void TestUploadCheckpointInvalidDirThrows()
+    {
+        // ResolveDir falls back to the parent of a non-existing dir; when that parent
+        // does not exist either, Load must surface an invalid-dir error.
+        var missing = Path.Combine(Path.GetTempPath(), "ossucp-missing-" + Guid.NewGuid(), "sub");
+        var cp = UploadCheckpoint.Create(
+            "bucket", "key", "/data/file.bin", missing,
+            123456, "2026-01-01T00:00:00Z", Defaults.DefaultUploadPartSize);
+        var ex = Assert.Throws<IOException>(() => cp.Load());
+        Assert.Contains("Invalid checkpoint dir", ex.Message);
+    }
+
+    [Fact]
     public void TestCrcCombineMatchesFullCompute()
     {
         Crc64.InitECMA();
