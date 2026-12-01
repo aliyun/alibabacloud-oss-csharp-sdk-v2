@@ -1,5 +1,11 @@
 # ChangeLog - Alibaba Cloud OSS SDK for C# v2
 
+## 版本号：0.4.0 日期：2026-12-01
+### 变更内容
+- Feature：Add file-like APIs ReadOnlyFile, AppendOnlyFile and WriteOnlyFile
+- Feature：Add high-level transfer APIs Uploader, Downloader and Copier
+- Fix：Correct FullJitterBackoff base/max parameter order in StandardRetryer
+
 ## 版本号：0.3.0 日期：2026-09-03
 ### 变更内容
 - Feature：Add agentic bucket
