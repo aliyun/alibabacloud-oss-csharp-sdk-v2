@@ -361,6 +361,8 @@ public class ClientBucketTest : IDisposable
         Assert.Equal(200, result2.StatusCode);
         Assert.NotNull(result2.RequestId);
 
+        Utils.WaitFor(5);
+
         result1 = await client.GetBucketAclAsync(
             new()
             {
